@@ -51,6 +51,7 @@ def with_gateway_retries(max_retries: int = 3):
 # Optional MongoDB (observatory & latency telemetry). Falls back to in-memory if unavailable.
 try:
     from pymongo import MongoClient, ASCENDING
+    from pymongo.errors import DuplicateKeyError
     _pymongo_available = True
 except ImportError:
     _pymongo_available = False
@@ -317,7 +318,8 @@ async def _follow_redirects_collecting_cookies(
     return resp, current_cookies
 
 # ------------------ AUTO LOGIN (RATE-LIMIT-FRIENDLY ENGINE) ------------------
-LOGIN_MAX_CAPTCHA_ATTEMPTS = 3
+LOGIN_MAX_CAPTCHA_ATTEMPTS = int(os.environ.get("LOGIN_MAX_CAPTCHA_ATTEMPTS", "3"))
+LOGIN_RETRY_PAUSE = float(os.environ.get("LOGIN_RETRY_PAUSE", "0.3"))  # seconds between captcha attempts; 0 = none
 LOGIN_COOLDOWN_SECONDS = int(os.environ.get("LOGIN_COOLDOWN_SECONDS", "60"))
 LOGIN_MEMO_SECONDS = float(os.environ.get("LOGIN_MEMO_SECONDS", "10"))
 LOGIN_MAX_PARALLEL = int(os.environ.get("LOGIN_MAX_PARALLEL", "64"))
@@ -452,7 +454,7 @@ async def _login_worker(username: str, password: str) -> tuple[httpx.Response, d
                 logger.warning(f"[LOGIN] user={username} attempt={attempt} rejected (captcha_bad={captcha_bad}). "
                                f"{'Retrying with a fresh captcha.' if attempt < LOGIN_MAX_CAPTCHA_ATTEMPTS else 'Giving up.'}")
                 if attempt < LOGIN_MAX_CAPTCHA_ATTEMPTS:
-                    await asyncio.sleep(random.uniform(0.7, 1.3) * attempt)
+                    await asyncio.sleep(LOGIN_RETRY_PAUSE)
     raise HTTPException(status_code=401, detail="Invalid credentials or captcha timeout.")
 
 
@@ -997,7 +999,8 @@ async def fetch_timetable(
     device_id: str = Form(default=""),
     server_id: str = Form(default="erp3"),
     academic_year_code: str = Form(default="19"),
-    semester_id: str = Form(default="1")
+    semester_id: str = Form(default="1"),
+    campus: str = Form(default="")
 ):
     start_time = time.time()
     cookie_jar = {
@@ -1084,6 +1087,7 @@ async def fetch_timetable(
 
         logger.info(f"[TIMETABLE] Timetable loop complete. Refreshed Status: {has_refreshed} in {time.time() - start_time:.3f}s")
         record_latency("timetable", (time.time() - start_time) * 1000.0, 200)
+        record_room_usage(campus, academic_year_code, semester_id, timetable_data)
         return {
             "success": True,
             "session_refreshed": has_refreshed,
@@ -2046,8 +2050,8 @@ async def fetch_profile(
             raise HTTPException(status_code=401, detail="ERP session expired. Please re-login.")
         tab.raise_for_status()
     personal = _parse_personal_tab(tab.text)
-    if not personal["hostel_status"]:
-        raise HTTPException(status_code=502, detail="Hostel Status field not found on the ERP profile.")
+    if not (personal["hostel_status"] or personal["campus"]):  # a profile without a hostel field still has a campus
+        raise HTTPException(status_code=502, detail="Campus and Hostel Status not found on the ERP profile.")
     return {
         "success": True,
         **_session_response(cookie_jar, php_sess_id, device_id, server_id, unquote(csrf_cookie) if csrf_cookie else ""),
@@ -2266,6 +2270,12 @@ async def fetch_handout_detail(
 
 _latency_pings_col = None
 _latency_daily_col = None
+_rooms_col = None
+
+ROOM_CAMPUSES = {"KLVZA", "KLAZIZ", "KLCDOE", "KLBCH"}
+ROOM_TTL_SECONDS = 150 * 24 * 3600
+_ROOM_DAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+_ROOM_RE = re.compile(r"Room\s*No\.?\s*[-:]?\s*([A-Za-z0-9]+)", re.I)
 
 MONGODB_URI = os.environ.get("MONGODB_URI", "")
 if _pymongo_available and MONGODB_URI:
@@ -2275,11 +2285,17 @@ if _pymongo_available and MONGODB_URI:
         _obs_db = _mongo_client["timetablekl"]
         _latency_pings_col = _obs_db["latency_pings"]
         _latency_daily_col = _obs_db["latency_daily_rollups"]
+        _rooms_col = _obs_db["room_occupancy"]
         # 30-day native TTL auto-expiry on raw latency pings (2592000 seconds)
         try:
             _latency_pings_col.create_index("timestamp", expireAfterSeconds=2592000)
             _latency_daily_col.create_index([("date", ASCENDING), ("route", ASCENDING)], unique=True)
             _latency_daily_col.create_index("route")
+            _rooms_col.create_index(
+                [("campus", ASCENDING), ("term", ASCENDING), ("room", ASCENDING), ("day", ASCENDING), ("slot", ASCENDING)],
+                unique=True,
+            )
+            _rooms_col.create_index("last_seen", expireAfterSeconds=ROOM_TTL_SECONDS)  # classes that stop being reported age out
         except Exception as idx_err:
             logger.debug(f"[LATENCY] Index setup notice: {idx_err}")
         logger.info("✅ MongoDB connected — latency observatory persistent.")
@@ -2287,6 +2303,60 @@ if _pymongo_available and MONGODB_URI:
         logger.error(f"[OBSERVATORY] MongoDB init failed, using in-memory fallback: {e}")
         _latency_pings_col = None
         _latency_daily_col = None
+        _rooms_col = None
+
+
+# ------------------ ROOM OCCUPANCY (collecting data for a future "free classrooms" screen) ------------------
+def extract_room_slots(timetable: dict) -> set:
+    """{(day, slot, ROOM)} for every timetable cell that names a room, e.g. '24AD3107 - L - S-57 - RoomNo-C607'."""
+    found = set()
+    for day, slots in (timetable or {}).items():
+        if day not in _ROOM_DAYS or not isinstance(slots, dict):
+            continue
+        for slot, cell in slots.items():
+            if not isinstance(cell, str) or cell.strip() in ("", "-"):
+                continue
+            match = _ROOM_RE.search(cell)
+            try:
+                number = int(slot)
+            except (TypeError, ValueError):
+                continue
+            if match and 1 <= number <= 20 and 2 <= len(match.group(1)) <= 12:
+                found.add((day, number, match.group(1).upper()))
+    return found
+
+
+def record_room_usage(campus: str, academic_year_code: str, semester_id: str, timetable: dict) -> None:
+    """Remember that these rooms have a class at these slots. Taken from the timetable we just read from the ERP
+    (not from anything the app uploads); no student ID is stored. Only a class can be recorded: a room with no
+    record is simply unknown, not proven free. Runs in the background and never affects the response."""
+    campus = (campus or "").strip().upper()
+    if _rooms_col is None or campus not in ROOM_CAMPUSES:
+        return
+    entries = extract_room_slots(timetable)
+    if not entries:
+        return
+    term = f"{academic_year_code}-{semester_id}"
+
+    def _bg_worker():
+        try:
+            now = datetime.datetime.utcnow()
+            new = 0
+            for day, slot, room in entries:
+                try:
+                    result = _rooms_col.update_one(
+                        {"campus": campus, "term": term, "room": room, "day": day, "slot": slot},
+                        {"$set": {"last_seen": now}, "$setOnInsert": {"first_seen": now}},
+                        upsert=True,
+                    )
+                    new += 1 if result.upserted_id is not None else 0
+                except DuplicateKeyError:
+                    pass  # another student's sync created the same record a moment earlier
+            logger.info(f"[ROOMS] {campus} {term}: {len(entries)} class slots seen, {new} new")
+        except Exception as e:
+            logger.warning(f"[ROOMS] could not record room usage: {e}")
+
+    threading.Thread(target=_bg_worker, daemon=True).start()
 
 _mem_latency_rollups = {}  # (date, route) -> stats dict
 
