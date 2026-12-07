@@ -175,7 +175,7 @@ async def lifespan(app: FastAPI):
     rooms_task = None
     if _room_sched_col is not None and ROOMS_ERP_USER and ROOMS_ERP_PASS:
         rooms_task = asyncio.create_task(_room_schedule_loop())
-        logger.info(f"[ROOMS] schedule refresh every {ROOMS_REFRESH_HOURS:g}h for {ROOMS_CAMPUS_CODE}")
+        logger.info(f"[ROOMS] schedule refresh every {ROOMS_REFRESH_HOURS:g}h for {', '.join(ROOMS_CAMPUSES)}")
     else:
         logger.info("[ROOMS] schedule refresh is off (needs MongoDB plus ROOMS_ERP_USER and ROOMS_ERP_PASS)")
     yield
@@ -2372,16 +2372,19 @@ def record_room_usage(campus: str, academic_year_code: str, semester_id: str, ti
 
 
 # ------------------ ROOM SCHEDULE FROM THE ERP (the "free classrooms" source of truth) ------------------
-# One logged-in fetch of the whole campus timetable by room, a few times a day, into Mongo. Students never trigger it.
+# One logged-in fetch per campus, a few times a day, into Mongo. Students never trigger it.
 ROOMS_ERP_BASE = os.environ.get("ROOMS_ERP_BASE", "https://erp.kluniversity.in")
 ROOMS_ERP_USER = os.environ.get("ROOMS_ERP_USER", "")
 ROOMS_ERP_PASS = os.environ.get("ROOMS_ERP_PASS", "")
-ROOMS_CAMPUS_CODE = os.environ.get("ROOMS_CAMPUS_CODE", "KLVZA")
-ROOMS_CAMP_ID = os.environ.get("ROOMS_CAMP_ID", "1")            # ERP's number for that campus (1 = Vijayawada)
+# campus code the app saves -> the ERP's number for that campus: Vijayawada, Aziznagar, Bachupally
+ROOMS_CAMPUSES = {
+    code.strip().upper(): camp.strip()
+    for code, camp in (pair.split(":") for pair in os.environ.get("ROOMS_CAMPUSES", "KLVZA:1,KLAZIZ:2,KLBCH:5").split(",") if ":" in pair)
+}
 ROOMS_ACADEMIC_YEAR = os.environ.get("ROOMS_ACADEMIC_YEAR", "29")  # ERP's id for 2026-2027
 ROOMS_SEMESTER = os.environ.get("ROOMS_SEMESTER", "2")          # 1 = odd, 2 = even
 ROOMS_REFRESH_HOURS = float(os.environ.get("ROOMS_REFRESH_HOURS", "6"))
-ROOMS_MIN_EXPECTED = int(os.environ.get("ROOMS_MIN_EXPECTED", "200"))  # fewer rooms than this = the fetch went wrong; keep the old data
+ROOMS_MIN_ROOMS = 10  # a fetch with fewer rooms than this, or under half of what we already hold, went wrong; keep the old data
 _ROOM_PART_RE = re.compile(r"^(.*?)\s*-\s*(MA|A|B|C|D)$", re.I)
 _ROOM_SLOTS = 7 * 24  # Mon..Sun x 24 slots, in the ERP's column order
 
@@ -2411,55 +2414,74 @@ def parse_room_schedule(html: str) -> dict:
     }
 
 
-def store_room_schedule(rooms: dict) -> int:
+def store_room_schedule(campus: str, rooms: dict) -> int:
     """Upsert every room, then drop rooms that vanished from this fetch. Old data stays readable the whole time."""
     started = datetime.datetime.utcnow()
     for key, room in rooms.items():
         _room_sched_col.update_one(
-            {"campus": ROOMS_CAMPUS_CODE, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER, "room": key},
+            {"campus": campus, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER, "room": key},
             {"$set": {"name": room["name"], "parts": room["parts"], "busy": room["busy"], "fetched_at": started}},
             upsert=True,
         )
     _room_sched_col.delete_many({
-        "campus": ROOMS_CAMPUS_CODE, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER, "fetched_at": {"$lt": started},
+        "campus": campus, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER, "fetched_at": {"$lt": started},
     })
     return len(rooms)
 
 
-async def refresh_room_schedule() -> int:
+def _rooms_url(route: str, camp_id: str) -> str:
+    return (
+        f"{ROOMS_ERP_BASE}/index.php?r=timetables%2Funiversitymasteracademictimetableview%2F{route}"
+        f"&UniversityMasterAcademicTimetableView%5Bcampid%5D={camp_id}"
+        f"&UniversityMasterAcademicTimetableView%5Bacademicyear%5D={ROOMS_ACADEMIC_YEAR}"
+        f"&UniversityMasterAcademicTimetableView%5Bsemesterid%5D={ROOMS_SEMESTER}&DynamicModel%5Bdownload_type%5D="
+    )
+
+
+async def _refresh_one_campus(client: httpx.AsyncClient, cookies: dict, campus: str, camp_id: str) -> int:
+    started = time.time()
+    page = _rooms_url("indexroomdaywisesearch", camp_id)
+    landing, cookies = await _follow_redirects_collecting_cookies(client, "GET", page, cookies, timeout=60)
+    csrf = extract_csrf(landing.text)
+    headers = {"X-Requested-With": "XMLHttpRequest", "Referer": page, "Accept": "text/html, */*; q=0.01"}
+    if csrf:
+        headers["X-CSRF-Token"] = csrf
+    res, cookies = await _follow_redirects_collecting_cookies(
+        client, "GET", _rooms_url("roomtimetablealldaysget", camp_id), cookies, timeout=90, headers=headers
+    )
+    if res.status_code != 200 or is_login_failed(res):
+        raise RuntimeError(f"room timetable request failed (status {res.status_code})")
+    rooms = await asyncio.to_thread(parse_room_schedule, res.text)
+    held = await asyncio.to_thread(
+        _room_sched_col.count_documents, {"campus": campus, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER}
+    )
+    need = max(ROOMS_MIN_ROOMS, held // 2)
+    if len(rooms) < need:
+        raise RuntimeError(f"only {len(rooms)} rooms parsed (expected at least {need}); keeping the old data")
+    saved = await asyncio.to_thread(store_room_schedule, campus, rooms)
+    _rooms_api_cache.pop(campus, None)
+    logger.info(f"[ROOMS] {campus}: {saved} rooms refreshed in {time.time() - started:.1f}s")
+    return saved
+
+
+async def refresh_room_schedule() -> dict:
+    """Log in once, then refresh every campus. One campus failing doesn't stop the others. -> {campus: rooms saved}"""
     if _room_sched_col is None:
         raise RuntimeError("MongoDB is not connected")
     if not (ROOMS_ERP_USER and ROOMS_ERP_PASS):
         raise RuntimeError("ROOMS_ERP_USER / ROOMS_ERP_PASS are not set")
-    started = time.time()
     _response, cookies = await _login_worker(ROOMS_ERP_USER, ROOMS_ERP_PASS, ROOMS_ERP_BASE)
-    page = (
-        f"{ROOMS_ERP_BASE}/index.php?r=timetables%2Funiversitymasteracademictimetableview%2Findexroomdaywisesearch"
-        f"&UniversityMasterAcademicTimetableView%5Bcampid%5D={ROOMS_CAMP_ID}"
-        f"&UniversityMasterAcademicTimetableView%5Bacademicyear%5D={ROOMS_ACADEMIC_YEAR}"
-        f"&UniversityMasterAcademicTimetableView%5Bsemesterid%5D={ROOMS_SEMESTER}&DynamicModel%5Bdownload_type%5D="
-    )
-    data_url = (
-        f"{ROOMS_ERP_BASE}/index.php?r=timetables%2Funiversitymasteracademictimetableview%2Froomtimetablealldaysget"
-        f"&UniversityMasterAcademicTimetableView%5Bcampid%5D={ROOMS_CAMP_ID}"
-        f"&UniversityMasterAcademicTimetableView%5Bacademicyear%5D={ROOMS_ACADEMIC_YEAR}"
-        f"&UniversityMasterAcademicTimetableView%5Bsemesterid%5D={ROOMS_SEMESTER}&DynamicModel%5Bdownload_type%5D="
-    )
+    done, failed = {}, {}
     async with _new_login_client() as client:
-        landing, cookies = await _follow_redirects_collecting_cookies(client, "GET", page, cookies, timeout=60)
-        csrf = extract_csrf(landing.text)
-        headers = {"X-Requested-With": "XMLHttpRequest", "Referer": page, "Accept": "text/html, */*; q=0.01"}
-        if csrf:
-            headers["X-CSRF-Token"] = csrf
-        res, cookies = await _follow_redirects_collecting_cookies(client, "GET", data_url, cookies, timeout=90, headers=headers)
-    if res.status_code != 200 or is_login_failed(res):
-        raise RuntimeError(f"room timetable request failed (status {res.status_code})")
-    rooms = await asyncio.to_thread(parse_room_schedule, res.text)
-    if len(rooms) < ROOMS_MIN_EXPECTED:
-        raise RuntimeError(f"only {len(rooms)} rooms parsed (expected at least {ROOMS_MIN_EXPECTED}); keeping the old data")
-    saved = await asyncio.to_thread(store_room_schedule, rooms)
-    logger.info(f"[ROOMS] schedule refreshed for {ROOMS_CAMPUS_CODE}: {saved} rooms in {time.time() - started:.1f}s")
-    return saved
+        for campus, camp_id in ROOMS_CAMPUSES.items():
+            try:
+                done[campus] = await _refresh_one_campus(client, cookies, campus, camp_id)
+            except Exception as e:
+                failed[campus] = repr(e)
+                logger.warning(f"[ROOMS] {campus} failed: {e!r}")
+    if failed and not done:
+        raise RuntimeError(f"no campus refreshed: {failed}")
+    return done
 
 
 async def _room_schedule_loop():
@@ -2474,6 +2496,48 @@ async def _room_schedule_loop():
             logger.warning(f"[ROOMS] schedule refresh failed: {e!r}; trying again in 15 minutes")
             wait = 900
         await asyncio.sleep(wait)
+
+
+# What the app reads: a campus's schedule for slots 1-11 in one small response (the app works out "free rooms" itself).
+ROOMS_API_SLOTS = 11
+ROOMS_API_CACHE_SECONDS = 300
+_rooms_api_cache: dict = {}  # campus -> {"at": time, "body": dict}
+
+
+def _rooms_api_body(campus: str) -> dict:
+    docs = list(_room_sched_col.find(
+        {"campus": campus, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER},
+        {"_id": 0, "name": 1, "busy": 1, "fetched_at": 1},
+    ))
+    rooms = []
+    for d in sorted(docs, key=lambda d: d["name"]):
+        busy = d["busy"]
+        # keep slots 1..ROOMS_API_SLOTS of each of the 7 days
+        rooms.append([d["name"], "".join(busy[day * 24: day * 24 + ROOMS_API_SLOTS] for day in range(7))])
+    fetched = max((d["fetched_at"] for d in docs), default=None)
+    return {
+        "campus": campus, "slots": ROOMS_API_SLOTS,
+        "fetched_at": fetched.strftime("%Y-%m-%dT%H:%M:%SZ") if fetched else None,
+        "rooms": rooms,
+    }
+
+
+@app.get("/room-schedule")
+async def room_schedule(campus: str = "KLVZA"):
+    """Busy/free grid of every room (Mon..Sun x slots 1-11; '1' = a class is scheduled). Cached for a few minutes."""
+    campus = campus.strip().upper()
+    if campus not in ROOMS_CAMPUSES:
+        raise HTTPException(status_code=404, detail="No room data for that campus.")
+    if _room_sched_col is None:
+        raise HTTPException(status_code=503, detail="Room data is not available right now.")
+    now = time.time()
+    cached = _rooms_api_cache.get(campus)
+    if cached is None or now - cached["at"] > ROOMS_API_CACHE_SECONDS:
+        body = await asyncio.to_thread(_rooms_api_body, campus)
+        if not body["rooms"]:
+            raise HTTPException(status_code=503, detail="Room data has not been loaded yet.")
+        cached = _rooms_api_cache[campus] = {"at": now, "body": body}
+    return JSONResponse(cached["body"], headers={"Cache-Control": f"public, max-age={ROOMS_API_CACHE_SECONDS}"})
 
 _mem_latency_rollups = {}  # (date, route) -> stats dict
 
