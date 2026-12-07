@@ -172,7 +172,15 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     logger.info("FastAPI app starting (direct ERP connection, no AWS gateway)...")
+    rooms_task = None
+    if _room_sched_col is not None and ROOMS_ERP_USER and ROOMS_ERP_PASS:
+        rooms_task = asyncio.create_task(_room_schedule_loop())
+        logger.info(f"[ROOMS] schedule refresh every {ROOMS_REFRESH_HOURS:g}h for {ROOMS_CAMPUS_CODE}")
+    else:
+        logger.info("[ROOMS] schedule refresh is off (needs MongoDB plus ROOMS_ERP_USER and ROOMS_ERP_PASS)")
     yield
+    if rooms_task:
+        rooms_task.cancel()
     logger.info("App stopped.")
 
 app = FastAPI(title="TimeTable & Attendance Backend", version="8.0.0", lifespan=lifespan)
@@ -304,10 +312,8 @@ async def _follow_redirects_collecting_cookies(
                 location = BASE_URL + "/" + location
 
             # Normalise scheme in case the ERP emits absolute http:// redirect targets.
-            if location.startswith("http://newerp.kluniversity.in:443"):
-                location = location.replace("http://newerp.kluniversity.in:443", "https://newerp.kluniversity.in")
-            elif location.startswith("http://newerp.kluniversity.in"):
-                location = location.replace("http://newerp.kluniversity.in", "https://newerp.kluniversity.in")
+            # (covers newerp and erp alike)
+            location = re.sub(r"^http://([a-z0-9.-]*kluniversity\.in)(:443)?", r"https://\1", location)
 
             current_url = location
             method = "GET"
@@ -356,9 +362,9 @@ def _login_step_ok(res: httpx.Response, step: str, username: str, attempt: int):
     res.raise_for_status()
 
 
-def _captcha_url_from(html: str) -> str | None:
+def _captcha_url_from(html: str, base: str = BASE_URL) -> str | None:
     m = re.search(r'src="([^"]*?r=site%2Fcaptcha[^"]*?)"', html)
-    return BASE_URL + m.group(1).replace("&amp;", "&") if m else None
+    return base + m.group(1).replace("&amp;", "&") if m else None
 
 
 FRIEND_HEADERS = {
@@ -384,8 +390,8 @@ def _hidden_inputs(html: str) -> dict:
     }
 
 
-async def _login_once(client: httpx.AsyncClient, username: str, password: str, attempt: int):
-    login_url = f"{BASE_URL}/index.php?r=site%2Flogin"
+async def _login_once(client: httpx.AsyncClient, username: str, password: str, attempt: int, base: str = BASE_URL):
+    login_url = f"{base}/index.php?r=site%2Flogin"
 
     res, cookies = await _follow_redirects_collecting_cookies(client, "GET", login_url, {})
     _login_step_ok(res, "page", username, attempt)
@@ -393,7 +399,7 @@ async def _login_once(client: httpx.AsyncClient, username: str, password: str, a
     csrf = hidden.get("_csrf") or extract_csrf(res.text)
     if not csrf:
         raise Exception("CSRF token not found on login page.")
-    captcha_url = _captcha_url_from(res.text) or f"{BASE_URL}/index.php?r=site%2Fcaptcha&v={int(time.time() * 1000)}"
+    captcha_url = _captcha_url_from(res.text, base) or f"{base}/index.php?r=site%2Fcaptcha&v={int(time.time() * 1000)}"
 
     cap, cookies = await _follow_redirects_collecting_cookies(
         client, "GET", captcha_url, cookies, headers={"Referer": login_url}
@@ -434,11 +440,11 @@ async def _login_once(client: httpx.AsyncClient, username: str, password: str, a
 
 
 
-async def _login_worker(username: str, password: str) -> tuple[httpx.Response, dict]:
+async def _login_worker(username: str, password: str, base: str = BASE_URL) -> tuple[httpx.Response, dict]:
     async with _get_login_sema():
         async with _new_login_client() as client:
             for attempt in range(1, LOGIN_MAX_CAPTCHA_ATTEMPTS + 1):
-                response, cookies, captcha_text, captcha_bytes = await _login_once(client, username, password, attempt)
+                response, cookies, captcha_text, captcha_bytes = await _login_once(client, username, password, attempt, base)
                 if not is_login_failed(response):
                     return response, cookies
 
@@ -2271,6 +2277,7 @@ async def fetch_handout_detail(
 _latency_pings_col = None
 _latency_daily_col = None
 _rooms_col = None
+_room_sched_col = None
 
 ROOM_CAMPUSES = {"KLVZA", "KLAZIZ", "KLCDOE", "KLBCH"}
 ROOM_TTL_SECONDS = 150 * 24 * 3600
@@ -2286,6 +2293,7 @@ if _pymongo_available and MONGODB_URI:
         _latency_pings_col = _obs_db["latency_pings"]
         _latency_daily_col = _obs_db["latency_daily_rollups"]
         _rooms_col = _obs_db["room_occupancy"]
+        _room_sched_col = _obs_db["room_schedule"]
         # 30-day native TTL auto-expiry on raw latency pings (2592000 seconds)
         try:
             _latency_pings_col.create_index("timestamp", expireAfterSeconds=2592000)
@@ -2296,6 +2304,9 @@ if _pymongo_available and MONGODB_URI:
                 unique=True,
             )
             _rooms_col.create_index("last_seen", expireAfterSeconds=ROOM_TTL_SECONDS)  # classes that stop being reported age out
+            _room_sched_col.create_index(
+                [("campus", ASCENDING), ("ay", ASCENDING), ("sem", ASCENDING), ("room", ASCENDING)], unique=True
+            )
         except Exception as idx_err:
             logger.debug(f"[LATENCY] Index setup notice: {idx_err}")
         logger.info("✅ MongoDB connected — latency observatory persistent.")
@@ -2304,6 +2315,7 @@ if _pymongo_available and MONGODB_URI:
         _latency_pings_col = None
         _latency_daily_col = None
         _rooms_col = None
+        _room_sched_col = None
 
 
 # ------------------ ROOM OCCUPANCY (collecting data for a future "free classrooms" screen) ------------------
@@ -2357,6 +2369,111 @@ def record_room_usage(campus: str, academic_year_code: str, semester_id: str, ti
             logger.warning(f"[ROOMS] could not record room usage: {e}")
 
     threading.Thread(target=_bg_worker, daemon=True).start()
+
+
+# ------------------ ROOM SCHEDULE FROM THE ERP (the "free classrooms" source of truth) ------------------
+# One logged-in fetch of the whole campus timetable by room, a few times a day, into Mongo. Students never trigger it.
+ROOMS_ERP_BASE = os.environ.get("ROOMS_ERP_BASE", "https://erp.kluniversity.in")
+ROOMS_ERP_USER = os.environ.get("ROOMS_ERP_USER", "")
+ROOMS_ERP_PASS = os.environ.get("ROOMS_ERP_PASS", "")
+ROOMS_CAMPUS_CODE = os.environ.get("ROOMS_CAMPUS_CODE", "KLVZA")
+ROOMS_CAMP_ID = os.environ.get("ROOMS_CAMP_ID", "1")            # ERP's number for that campus (1 = Vijayawada)
+ROOMS_ACADEMIC_YEAR = os.environ.get("ROOMS_ACADEMIC_YEAR", "29")  # ERP's id for 2026-2027
+ROOMS_SEMESTER = os.environ.get("ROOMS_SEMESTER", "2")          # 1 = odd, 2 = even
+ROOMS_REFRESH_HOURS = float(os.environ.get("ROOMS_REFRESH_HOURS", "6"))
+ROOMS_MIN_EXPECTED = int(os.environ.get("ROOMS_MIN_EXPECTED", "200"))  # fewer rooms than this = the fetch went wrong; keep the old data
+_ROOM_PART_RE = re.compile(r"^(.*?)\s*-\s*(MA|A|B|C|D)$", re.I)
+_ROOM_SLOTS = 7 * 24  # Mon..Sun x 24 slots, in the ERP's column order
+
+
+def parse_room_schedule(html: str) -> dict:
+    """{ROOM: {"name", "parts", "busy"}} where busy is 168 chars of 0/1 (day*24 + slot-1; Mon=0..Sun=6).
+    A room's parts (C408-A, -B, -C, -D, -MA) are merged: busy if ANY part has a class. R505A and R505B stay separate rooms."""
+    rooms: dict = {}
+    import lxml.html  # much faster than BeautifulSoup for ~200k cells
+    for tr in lxml.html.fromstring(html).xpath("//table//tbody/tr"):
+        cells = [" ".join(td.text_content().split()) for td in tr.xpath("./td")]
+        if len(cells) != _ROOM_SLOTS + 1:
+            continue
+        raw = cells[0].strip()
+        match = _ROOM_PART_RE.match(raw)
+        base, part = (match.group(1), match.group(2).upper()) if match else (raw, "")
+        key = re.sub(r"\s+", "", base).upper()
+        if not key:
+            continue
+        busy = [c not in ("", "-") for c in cells[1:]]
+        room = rooms.setdefault(key, {"name": base.strip(), "parts": set(), "busy": [False] * _ROOM_SLOTS})
+        room["parts"].add(part or "-")
+        room["busy"] = [a or b for a, b in zip(room["busy"], busy)]
+    return {
+        k: {"name": v["name"], "parts": sorted(v["parts"]), "busy": "".join("1" if b else "0" for b in v["busy"])}
+        for k, v in rooms.items()
+    }
+
+
+def store_room_schedule(rooms: dict) -> int:
+    """Upsert every room, then drop rooms that vanished from this fetch. Old data stays readable the whole time."""
+    started = datetime.datetime.utcnow()
+    for key, room in rooms.items():
+        _room_sched_col.update_one(
+            {"campus": ROOMS_CAMPUS_CODE, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER, "room": key},
+            {"$set": {"name": room["name"], "parts": room["parts"], "busy": room["busy"], "fetched_at": started}},
+            upsert=True,
+        )
+    _room_sched_col.delete_many({
+        "campus": ROOMS_CAMPUS_CODE, "ay": ROOMS_ACADEMIC_YEAR, "sem": ROOMS_SEMESTER, "fetched_at": {"$lt": started},
+    })
+    return len(rooms)
+
+
+async def refresh_room_schedule() -> int:
+    if _room_sched_col is None:
+        raise RuntimeError("MongoDB is not connected")
+    if not (ROOMS_ERP_USER and ROOMS_ERP_PASS):
+        raise RuntimeError("ROOMS_ERP_USER / ROOMS_ERP_PASS are not set")
+    started = time.time()
+    _response, cookies = await _login_worker(ROOMS_ERP_USER, ROOMS_ERP_PASS, ROOMS_ERP_BASE)
+    page = (
+        f"{ROOMS_ERP_BASE}/index.php?r=timetables%2Funiversitymasteracademictimetableview%2Findexroomdaywisesearch"
+        f"&UniversityMasterAcademicTimetableView%5Bcampid%5D={ROOMS_CAMP_ID}"
+        f"&UniversityMasterAcademicTimetableView%5Bacademicyear%5D={ROOMS_ACADEMIC_YEAR}"
+        f"&UniversityMasterAcademicTimetableView%5Bsemesterid%5D={ROOMS_SEMESTER}&DynamicModel%5Bdownload_type%5D="
+    )
+    data_url = (
+        f"{ROOMS_ERP_BASE}/index.php?r=timetables%2Funiversitymasteracademictimetableview%2Froomtimetablealldaysget"
+        f"&UniversityMasterAcademicTimetableView%5Bcampid%5D={ROOMS_CAMP_ID}"
+        f"&UniversityMasterAcademicTimetableView%5Bacademicyear%5D={ROOMS_ACADEMIC_YEAR}"
+        f"&UniversityMasterAcademicTimetableView%5Bsemesterid%5D={ROOMS_SEMESTER}&DynamicModel%5Bdownload_type%5D="
+    )
+    async with _new_login_client() as client:
+        landing, cookies = await _follow_redirects_collecting_cookies(client, "GET", page, cookies, timeout=60)
+        csrf = extract_csrf(landing.text)
+        headers = {"X-Requested-With": "XMLHttpRequest", "Referer": page, "Accept": "text/html, */*; q=0.01"}
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+        res, cookies = await _follow_redirects_collecting_cookies(client, "GET", data_url, cookies, timeout=90, headers=headers)
+    if res.status_code != 200 or is_login_failed(res):
+        raise RuntimeError(f"room timetable request failed (status {res.status_code})")
+    rooms = await asyncio.to_thread(parse_room_schedule, res.text)
+    if len(rooms) < ROOMS_MIN_EXPECTED:
+        raise RuntimeError(f"only {len(rooms)} rooms parsed (expected at least {ROOMS_MIN_EXPECTED}); keeping the old data")
+    saved = await asyncio.to_thread(store_room_schedule, rooms)
+    logger.info(f"[ROOMS] schedule refreshed for {ROOMS_CAMPUS_CODE}: {saved} rooms in {time.time() - started:.1f}s")
+    return saved
+
+
+async def _room_schedule_loop():
+    await asyncio.sleep(20)  # let the app finish starting
+    while True:
+        try:
+            await refresh_room_schedule()
+            wait = ROOMS_REFRESH_HOURS * 3600
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[ROOMS] schedule refresh failed: {e!r}; trying again in 15 minutes")
+            wait = 900
+        await asyncio.sleep(wait)
 
 _mem_latency_rollups = {}  # (date, route) -> stats dict
 
