@@ -2765,6 +2765,16 @@ def get_benchmark_stats(time_range: str = "all") -> dict:
 STATS_KEY = os.environ.get("STATS_KEY", "")
 USERS_KEEP_DAYS = 120
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9]{6,20}$")
+_MULTIPART_USERNAME_RE = re.compile(rb'name="username"[^\r\n]*\r?\n\r?\n(.*?)\r?\n--', re.S)
+
+
+def _username_from_body(content_type: str, body: bytes) -> str:
+    """The `username` field of a form post. The app sends multipart/form-data; plain url-encoded forms work too."""
+    if "multipart/form-data" in content_type:
+        found = _MULTIPART_USERNAME_RE.search(body)
+        return found.group(1).decode("utf-8", "ignore").strip() if found else ""
+    form = urllib.parse.parse_qs(body.decode("utf-8", "ignore"))
+    return (form.get("username") or [""])[0]
 _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 _users_seen: dict = {"date": "", "ids": set()}  # today's ids already stored, so the database is hit once per person
 
@@ -2841,8 +2851,8 @@ class UserCountMiddleware:
         finally:
             if 200 <= status["code"] < 400 and chunks:
                 try:
-                    form = urllib.parse.parse_qs(b"".join(chunks).decode("utf-8", "ignore"))
-                    await note_user((form.get("username") or [""])[0])
+                    content_type = dict(scope.get("headers") or []).get(b"content-type", b"").decode("latin-1").lower()
+                    await note_user(_username_from_body(content_type, b"".join(chunks)))
                 except Exception as err:
                     logger.warning(f"[USERS] could not read the request: {err}")
 
