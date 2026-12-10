@@ -2765,18 +2765,22 @@ def get_benchmark_stats(time_range: str = "all") -> dict:
 STATS_KEY = os.environ.get("STATS_KEY", "")
 USERS_KEEP_DAYS = 120
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9]{6,20}$")
-_MULTIPART_USERNAME_RE = re.compile(rb'name="username"[^\r\n]*\r?\n\r?\n(.*?)\r?\n--', re.S)
+# The campuses the stats page lists by name. Anyone else with a campus goes under "other"; requests that carry no
+# campus at all (an app version from before the campus was sent, or a profile not read yet) go under "unknown".
+USER_CAMPUSES = tuple(c.strip().upper() for c in os.environ.get("USER_CAMPUSES", "KLVZA,KLAZIZ,KLBCH").split(",") if c.strip())
+_CAMPUS_RE = re.compile(r"^[A-Z0-9]{2,12}$")
 
 
-def _username_from_body(content_type: str, body: bytes) -> str:
-    """The `username` field of a form post. The app sends multipart/form-data; plain url-encoded forms work too."""
+def _form_field(content_type: str, body: bytes, name: str) -> str:
+    """One field of a form post. The app sends multipart/form-data; plain url-encoded forms work too."""
     if "multipart/form-data" in content_type:
-        found = _MULTIPART_USERNAME_RE.search(body)
+        pattern = rb'name="' + re.escape(name.encode()) + rb'"[^\r\n]*\r?\n\r?\n(.*?)\r?\n--'
+        found = re.search(pattern, body, re.S)
         return found.group(1).decode("utf-8", "ignore").strip() if found else ""
     form = urllib.parse.parse_qs(body.decode("utf-8", "ignore"))
-    return (form.get("username") or [""])[0]
+    return (form.get(name) or [""])[0].strip()
 _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-_users_seen: dict = {"date": "", "ids": set()}  # today's ids already stored, so the database is hit once per person
+_users_seen: dict = {"date": "", "ids": {}}  # today: id -> campus stored for it ("" if none yet), so the database is hit once per person
 
 
 def _today_ist() -> str:
@@ -2787,7 +2791,7 @@ def _anon_id(username: str) -> str:
     return username.strip().lower()
 
 
-def _record_user_sync(date: str, uid: str):
+def _record_user_sync(date: str, uid: str, campus: str):
     if _users_col is None:
         return
     try:
@@ -2796,23 +2800,31 @@ def _record_user_sync(date: str, uid: str):
             {"$setOnInsert": {"at": datetime.datetime.now(datetime.timezone.utc)}},
             upsert=True,
         )
+        if campus:
+            # fills in a missing campus; one that is already stored is never replaced or removed
+            _users_col.update_one({"date": date, "uid": uid, "campus": {"$exists": False}}, {"$set": {"campus": campus}})
     except Exception as err:  # counting must never affect a request
         logger.warning(f"[USERS] could not record: {err}")
 
 
-async def note_user(username: str):
-    """Counts this ID once for today."""
+async def note_user(username: str, campus: str = ""):
+    """Counts this ID once for today, with its campus when the request carried one."""
     if not username or not _USER_ID_RE.match(username.strip()):
         return
     date = _today_ist()
     if _users_seen["date"] != date:
         _users_seen["date"] = date
-        _users_seen["ids"] = set()
+        _users_seen["ids"] = {}
+    campus = (campus or "").strip().upper()
+    if not _CAMPUS_RE.match(campus):
+        campus = ""
     uid = _anon_id(username)
-    if uid in _users_seen["ids"]:
+    stored = _users_seen["ids"].get(uid)
+    # nothing new to write: already counted, and either it has a campus or this request has none to add
+    if stored is not None and (stored or not campus):
         return
-    _users_seen["ids"].add(uid)
-    await asyncio.to_thread(_record_user_sync, date, uid)
+    _users_seen["ids"][uid] = campus
+    await asyncio.to_thread(_record_user_sync, date, uid, campus)
 
 
 class UserCountMiddleware:
@@ -2852,7 +2864,8 @@ class UserCountMiddleware:
             if 200 <= status["code"] < 400 and chunks:
                 try:
                     content_type = dict(scope.get("headers") or []).get(b"content-type", b"").decode("latin-1").lower()
-                    await note_user(_username_from_body(content_type, b"".join(chunks)))
+                    body = b"".join(chunks)
+                    await note_user(_form_field(content_type, body, "username"), _form_field(content_type, body, "campus"))
                 except Exception as err:
                     logger.warning(f"[USERS] could not read the request: {err}")
 
@@ -2860,24 +2873,55 @@ class UserCountMiddleware:
 app.add_middleware(UserCountMiddleware)
 
 
+def _campus_bucket(campus: str) -> str:
+    if not campus:
+        return "unknown"  # no campus sent: an older app version, or the profile has not been read yet
+    return campus if campus in USER_CAMPUSES else "other"
+
+
+def _split_by_campus(counts: dict) -> dict:
+    """{raw campus: people} -> one count for each listed campus, plus "other" and "unknown"."""
+    split = {name: 0 for name in USER_CAMPUSES}
+    split["other"] = 0
+    split["unknown"] = 0
+    for campus, people in counts.items():
+        split[_campus_bucket(campus)] += people
+    return split
+
+
 @app.get("/stats/daily-users")
 async def daily_users(key: str = "", days: int = 30):
-    """Unique people per day (IST), newest first. Needs STATS_KEY."""
+    """Unique people per day (IST), newest first, in total and by campus. Needs STATS_KEY."""
     if not STATS_KEY or not hmac.compare_digest(key.encode(), STATS_KEY.encode()):
         raise HTTPException(status_code=404, detail="Not found")
     days = max(1, min(days, USERS_KEEP_DAYS))
     if _users_col is None:
         today = _today_ist()
-        return {"database": "none", "days": [{"date": today, "users": len(_users_seen["ids"]) if _users_seen["date"] == today else 0}]}
+        counts: dict = {}
+        if _users_seen["date"] == today:
+            for campus in _users_seen["ids"].values():
+                counts[campus] = counts.get(campus, 0) + 1
+        return {"database": "none", "days": [{"date": today, "users": sum(counts.values()), "campuses": _split_by_campus(counts)}]}
     since = (datetime.datetime.now(_IST) - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
     rows = await asyncio.to_thread(
         lambda: list(
             _users_col.aggregate(
-                [{"$match": {"date": {"$gte": since}}}, {"$group": {"_id": "$date", "users": {"$sum": 1}}}, {"$sort": {"_id": -1}}]
+                [
+                    {"$match": {"date": {"$gte": since}}},
+                    {"$group": {"_id": {"date": "$date", "campus": {"$ifNull": ["$campus", ""]}}, "people": {"$sum": 1}}},
+                ]
             )
         )
     )
-    return {"days": [{"date": r["_id"], "users": r["users"]} for r in rows]}
+    per_day: dict = {}
+    for row in rows:
+        per_day.setdefault(row["_id"]["date"], {})[row["_id"]["campus"]] = row["people"]
+    return {
+        "days": [
+            {"date": date, "users": sum(counts.values()), "campuses": _split_by_campus(counts)}
+            for date, counts in sorted(per_day.items(), reverse=True)
+        ]
+    }
 
 
 @app.get("/api/benchmarks/stats")
