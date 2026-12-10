@@ -2757,18 +2757,16 @@ def get_benchmark_stats(time_range: str = "all") -> dict:
 
 # ------------------ DAILY ACTIVE USERS (anonymous) ------------------
 # One count per person per day, across every endpoint, so we know roughly how many students use the app.
-# The ERP ID is never stored: only a salted HMAC of it (USERS_SALT) and the date. Without the salt the stored
-# values can't be turned back into IDs. A person counts once the server has answered one of their requests
-# successfully (a wrong password or a random ID typed into the form doesn't count).
+# The ID (upper/lower case ignored) and the date are stored in the daily_users collection. A person counts once
+# the server has answered one of their requests successfully (a wrong password or a random ID typed into the
+# form doesn't count).
 # This counts people who reached the server that day; someone who only opens the app and reads what is already
 # saved on their phone does not call the server, so it is a floor on daily users, not the full number.
-USERS_SALT = os.environ.get("USERS_SALT", "")
 STATS_KEY = os.environ.get("STATS_KEY", "")
 USERS_KEEP_DAYS = 120
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9]{6,20}$")
 _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 _users_seen: dict = {"date": "", "ids": set()}  # today's ids already stored, so the database is hit once per person
-_users_warned = False
 
 
 def _today_ist() -> str:
@@ -2776,7 +2774,7 @@ def _today_ist() -> str:
 
 
 def _anon_id(username: str) -> str:
-    return hmac.new(USERS_SALT.encode(), username.strip().lower().encode(), hashlib.sha256).hexdigest()[:20]
+    return username.strip().lower()
 
 
 def _record_user_sync(date: str, uid: str):
@@ -2794,12 +2792,6 @@ def _record_user_sync(date: str, uid: str):
 
 async def note_user(username: str):
     """Counts this ID once for today."""
-    global _users_warned
-    if not USERS_SALT:
-        if not _users_warned:
-            _users_warned = True
-            logger.warning("[USERS] USERS_SALT is not set, so daily users are not being counted")
-        return
     if not username or not _USER_ID_RE.match(username.strip()):
         return
     date = _today_ist()
