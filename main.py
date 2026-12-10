@@ -25,6 +25,7 @@ import hashlib
 import base64
 import secrets
 import datetime
+import urllib.parse
 import functools
 from bs4 import BeautifulSoup
 
@@ -2278,6 +2279,7 @@ _latency_pings_col = None
 _latency_daily_col = None
 _rooms_col = None
 _room_sched_col = None
+_users_col = None
 
 ROOM_CAMPUSES = {"KLVZA", "KLAZIZ", "KLCDOE", "KLBCH"}
 ROOM_TTL_SECONDS = 150 * 24 * 3600
@@ -2294,6 +2296,7 @@ if _pymongo_available and MONGODB_URI:
         _latency_daily_col = _obs_db["latency_daily_rollups"]
         _rooms_col = _obs_db["room_occupancy"]
         _room_sched_col = _obs_db["room_schedule"]
+        _users_col = _obs_db["daily_users"]
         # 30-day native TTL auto-expiry on raw latency pings (2592000 seconds)
         try:
             _latency_pings_col.create_index("timestamp", expireAfterSeconds=2592000)
@@ -2307,6 +2310,8 @@ if _pymongo_available and MONGODB_URI:
             _room_sched_col.create_index(
                 [("campus", ASCENDING), ("ay", ASCENDING), ("sem", ASCENDING), ("room", ASCENDING)], unique=True
             )
+            _users_col.create_index([("date", ASCENDING), ("uid", ASCENDING)], unique=True)
+            _users_col.create_index("at", expireAfterSeconds=USERS_KEEP_DAYS * 24 * 3600)  # old days age out
         except Exception as idx_err:
             logger.debug(f"[LATENCY] Index setup notice: {idx_err}")
         logger.info("✅ MongoDB connected — latency observatory persistent.")
@@ -2749,6 +2754,129 @@ def get_benchmark_stats(time_range: str = "all") -> dict:
         "routes": route_stats,
         "server_time": now.strftime("%Y-%m-%d %H:%M:%S UTC")
     }
+
+# ------------------ DAILY ACTIVE USERS (anonymous) ------------------
+# One count per person per day, across every endpoint, so we know roughly how many students use the app.
+# The ERP ID is never stored: only a salted HMAC of it (USERS_SALT) and the date. Without the salt the stored
+# values can't be turned back into IDs. A person counts once the server has answered one of their requests
+# successfully (a wrong password or a random ID typed into the form doesn't count).
+# This counts people who reached the server that day; someone who only opens the app and reads what is already
+# saved on their phone does not call the server, so it is a floor on daily users, not the full number.
+USERS_SALT = os.environ.get("USERS_SALT", "")
+STATS_KEY = os.environ.get("STATS_KEY", "")
+USERS_KEEP_DAYS = 120
+_USER_ID_RE = re.compile(r"^[A-Za-z0-9]{6,20}$")
+_IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+_users_seen: dict = {"date": "", "ids": set()}  # today's ids already stored, so the database is hit once per person
+_users_warned = False
+
+
+def _today_ist() -> str:
+    return datetime.datetime.now(_IST).strftime("%Y-%m-%d")
+
+
+def _anon_id(username: str) -> str:
+    return hmac.new(USERS_SALT.encode(), username.strip().lower().encode(), hashlib.sha256).hexdigest()[:20]
+
+
+def _record_user_sync(date: str, uid: str):
+    if _users_col is None:
+        return
+    try:
+        _users_col.update_one(
+            {"date": date, "uid": uid},
+            {"$setOnInsert": {"at": datetime.datetime.now(datetime.timezone.utc)}},
+            upsert=True,
+        )
+    except Exception as err:  # counting must never affect a request
+        logger.warning(f"[USERS] could not record: {err}")
+
+
+async def note_user(username: str):
+    """Counts this ID once for today."""
+    global _users_warned
+    if not USERS_SALT:
+        if not _users_warned:
+            _users_warned = True
+            logger.warning("[USERS] USERS_SALT is not set, so daily users are not being counted")
+        return
+    if not username or not _USER_ID_RE.match(username.strip()):
+        return
+    date = _today_ist()
+    if _users_seen["date"] != date:
+        _users_seen["date"] = date
+        _users_seen["ids"] = set()
+    uid = _anon_id(username)
+    if uid in _users_seen["ids"]:
+        return
+    _users_seen["ids"].add(uid)
+    await asyncio.to_thread(_record_user_sync, date, uid)
+
+
+class UserCountMiddleware:
+    """Reads the username from form posts as they pass through (the request is forwarded untouched) and counts it
+    when the answer is a success."""
+
+    MAX_BODY = 64 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+
+        chunks, size = [], 0
+
+        async def tee_receive():
+            nonlocal size
+            message = await receive()
+            if message["type"] == "http.request" and size < self.MAX_BODY:
+                piece = message.get("body", b"")
+                chunks.append(piece)
+                size += len(piece)
+            return message
+
+        status = {"code": 0}
+
+        async def tee_send(message):
+            if message["type"] == "http.response.start":
+                status["code"] = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, tee_receive, tee_send)
+        finally:
+            if 200 <= status["code"] < 400 and chunks:
+                try:
+                    form = urllib.parse.parse_qs(b"".join(chunks).decode("utf-8", "ignore"))
+                    await note_user((form.get("username") or [""])[0])
+                except Exception as err:
+                    logger.warning(f"[USERS] could not read the request: {err}")
+
+
+app.add_middleware(UserCountMiddleware)
+
+
+@app.get("/stats/daily-users")
+async def daily_users(key: str = "", days: int = 30):
+    """Unique people per day (IST), newest first. Needs STATS_KEY."""
+    if not STATS_KEY or not hmac.compare_digest(key.encode(), STATS_KEY.encode()):
+        raise HTTPException(status_code=404, detail="Not found")
+    days = max(1, min(days, USERS_KEEP_DAYS))
+    if _users_col is None:
+        today = _today_ist()
+        return {"database": "none", "days": [{"date": today, "users": len(_users_seen["ids"]) if _users_seen["date"] == today else 0}]}
+    since = (datetime.datetime.now(_IST) - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    rows = await asyncio.to_thread(
+        lambda: list(
+            _users_col.aggregate(
+                [{"$match": {"date": {"$gte": since}}}, {"$group": {"_id": "$date", "users": {"$sum": 1}}}, {"$sort": {"_id": -1}}]
+            )
+        )
+    )
+    return {"days": [{"date": r["_id"], "users": r["users"]} for r in rows]}
+
 
 @app.get("/api/benchmarks/stats")
 async def api_benchmarks_stats(range: str = "all"):
