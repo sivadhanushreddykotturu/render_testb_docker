@@ -2757,6 +2757,7 @@ def get_benchmark_stats(time_range: str = "all") -> dict:
 
 # ------------------ DAILY ACTIVE USERS (anonymous) ------------------
 # One count per person per day, across every endpoint, so we know roughly how many students use the app.
+# Friend lookups (form field friend=1) are not counted.
 # The ID (upper/lower case ignored) and the date are stored in the daily_users collection. A person counts once
 # the server has answered one of their requests successfully (a wrong password or a random ID typed into the
 # form doesn't count).
@@ -2865,7 +2866,9 @@ class UserCountMiddleware:
                 try:
                     content_type = dict(scope.get("headers") or []).get(b"content-type", b"").decode("latin-1").lower()
                     body = b"".join(chunks)
-                    await note_user(_form_field(content_type, body, "username"), _form_field(content_type, body, "campus"))
+                    # the app marks a lookup of someone else's ID (a friend): that person didn't use the app
+                    if _form_field(content_type, body, "friend") != "1":
+                        await note_user(_form_field(content_type, body, "username"), _form_field(content_type, body, "campus"))
                 except Exception as err:
                     logger.warning(f"[USERS] could not read the request: {err}")
 
